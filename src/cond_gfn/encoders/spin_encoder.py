@@ -1,0 +1,14 @@
+"""The original six channels shared by the FNO and conditional MLP."""
+import math
+import torch
+
+
+def input_features(fields, couplings, partial_spins, known_mask):
+    """Return [batch, 6, sites]; callers supply already-masked partial spins."""
+    batch_size, num_sites = fields.shape
+    position = torch.arange(num_sites, device=fields.device) * (2 * math.pi / num_sites)
+    return torch.stack([
+        fields, couplings[:, None].expand_as(fields), partial_spins, known_mask,
+        position.sin().expand(batch_size, -1),
+        position.cos().expand(batch_size, -1),
+    ], dim=1)

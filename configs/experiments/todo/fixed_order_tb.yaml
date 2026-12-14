@@ -1,0 +1,5 @@
+extends: ../default.yaml
+ordering:
+  name: fixed
+loss:
+  name: trajectory_balance

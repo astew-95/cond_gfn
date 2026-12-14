@@ -1,0 +1,141 @@
+import copy
+import time
+import torch
+from cond_gfn.data.examples import BatchStream, sample_spin_examples
+from cond_gfn.gfn.sampling import sample, score_trajectory
+from cond_gfn.models.conditional_ffn import parameter_count
+from cond_gfn.training.checkpoints import save_checkpoint
+from cond_gfn.training.evaluation import evaluate, export_distribution, sampling_benchmark
+
+def training_step(model, optimizer, batch, reward, loss_function, order):
+    """
+    Time reward + forward + backward + clipping + Adam, excluding batch creation.
+    """
+    start = time.perf_counter()
+    optimizer.zero_grad(set_to_none=True)
+    spins, conditions = batch
+    fields = conditions["fields"]
+    couplings = conditions["couplings"]
+    trajectory = score_trajectory(model, spins, fields, couplings, order)
+    loss = loss_function(trajectory, reward(spins, fields, couplings))
+    if not torch.isfinite(loss):
+        raise RuntimeError("Nonfinite trajectory-balance loss.")
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+    optimizer.step()
+    duration = time.perf_counter() - start
+    return float(loss.detach()), duration
+
+
+def train(experiment, config, logger):
+    settings, seed = config["training"], config["seed"]
+    models, optimizers = experiment["models"], experiment["optimizers"]
+    stream = experiment["stream"]
+    seconds, steps = dict.fromkeys(models, 0.0), dict.fromkeys(models, 0)
+    history = {name: [] for name in models}
+    started = time.perf_counter()
+    evaluation_seconds = 0.0
+
+    def record(name):
+        nonlocal evaluation_seconds
+        begin = time.perf_counter()
+        models[name].eval()
+        #mean, per_context = evaluate(models[name],conditions=experiment["held_out"],method=config["evaluation"]["method"],reward=experiment["reward"],order=experiment["order"],)
+        mean, per_context = evaluate(models[name], conditions=experiment["held_out"], method=config["evaluation"]["method"], reward=experiment["reward"], order=experiment["order"], **config["evaluation"].get("approximation", {}))
+        models[name].train()
+        evaluation_seconds += time.perf_counter() - begin
+        entry = dict(steps=steps[name], training_seconds=seconds[name], **mean, per_context=per_context)
+        history[name].append(entry)
+        logger.log(steps[name], f"{name}/validation", mean, seconds[name])
+        return entry
+
+    def update(name, batch, phase):
+        loss, duration = training_step(models[name], optimizers[name], batch, experiment["reward"], experiment["loss"], experiment["order"])
+        seconds[name] += duration
+        steps[name] += 1
+        logger.log(steps[name], f"{name}/{phase}", {"loss": loss, "step_seconds": duration}, seconds[name])
+        return duration
+
+    def save(name, phase, active_stream):
+        path = logger.directory / "checkpoints" / f"{name}_{phase}.pt"
+        save_checkpoint(path, models[name], optimizers[name], active_stream, torch.Generator().manual_seed(123456), steps[name], seconds[name], {**config, "checkpoint_backbone": name, "checkpoint_phase": phase})
+
+    for name, model in models.items():
+        record(name)
+        warm_model = copy.deepcopy(model)
+        warm_optimizer = torch.optim.Adam(warm_model.parameters(), lr=settings["lr"])
+        warm_stream = BatchStream( seed + 4,  experiment["train"],  settings["batch_size"],  sample_examples=sample_spin_examples,)
+        for _ in range(5):
+            training_step(warm_model, warm_optimizer, warm_stream.next(), experiment["reward"], experiment["loss"], experiment["order"])
+        del warm_model, warm_optimizer
+
+    for step in range(1, settings["steps"] + 1):
+        batch = stream.next()
+        names = list(models) if step % 2 else list(reversed(models))
+        for name in names:
+            update(name, batch, "paired")
+        if step % settings["eval_every"] == 0 or step == settings["steps"]:
+            for name in models:
+                record(name)
+            print(f"step {step}: " + ", ".join(f"{name} metric={history[name][-1]['metric']:.4f}" for name in models))
+    equal_steps = {name: history[name][-1] for name in models}
+    for name in models:
+        save(name, "equal_steps", stream)
+
+    budget = max(seconds.values())
+    for name in models:
+        continuation = BatchStream( seed + 3,  experiment["train"],  settings["batch_size"],  sample_examples=sample_spin_examples,)
+        continuation.load_state_dict(stream.state_dict())
+        max_duration = 0.0
+        while settings["equal_time"] and seconds[name] < budget:
+            if steps[name] >= settings["max_steps"]:
+                raise RuntimeError("Equal-time extension hit max_steps; increase it.")
+            max_duration = max(max_duration, update(name, continuation.next(), "time_extension"))
+            if steps[name] % settings["eval_every"] == 0:
+                record(name)
+        if seconds[name] - budget > max_duration + 1e-6:
+            raise RuntimeError("Time-budget overshoot exceeded one optimizer step.")
+        if history[name][-1]["steps"] != steps[name]:
+            record(name)
+        save(name, "final", continuation)
+
+    evaluation = config["evaluation"]
+
+    benchmarks = {
+        name: sampling_benchmark(
+            model,
+            conditions=experiment["held_out"],
+            count=evaluation["sample_count"],
+            repeats=evaluation["benchmark_repeats"],
+            task=experiment["task"],
+            order=experiment["order"],
+        )
+        for name, model in models.items()
+    }
+    samples_folder = logger.directory / "samples"
+    samples_folder.mkdir(exist_ok=True)
+
+    conditions = {name: values[:1].expand( evaluation["sample_count"], *values.shape[1:] )  for name, values in experiment["held_out"].items() }
+
+    for name, model in models.items():
+        model.eval()
+        generator = torch.Generator().manual_seed(123456)
+        with torch.no_grad():
+            draws = experiment["sampler"](model, conditions, generator)
+        torch.save( {"samples": draws, "conditions": conditions}, samples_folder / f"{name}.pt", )
+    
+    if evaluation["method"] == "exact_enumeration":
+        export_distribution(samples_folder / "distribution.csv", models, experiment["held_out"]["fields"], experiment["held_out"]["couplings"], experiment["reward"], experiment["order"])
+    
+    logger.write("contexts.json", { split: {  name: values.tolist() for name, values in experiment[split].items() }  for split in ("train", "held_out")})
+    result = dict(seed=seed, shared_paired_batch_sha256=stream.digest.hexdigest(), equal_time_budget_seconds=budget, equal_steps=equal_steps,  final={name: history[name][-1] for name in models},  sampling_benchmark=benchmarks, history=history)
+    logger.write("comparison.json", result)
+    summary = {"seed": seed, "wall_seconds": time.perf_counter() - started, "evaluation_seconds": evaluation_seconds, "paired_batch_sha256": stream.digest.hexdigest()}
+    for name in models:
+        summary[f"{name}_parameters"] = parameter_count(models[name])
+        for phase in ("equal_steps", "final"):
+            for key, value in result[phase][name].items():
+                if key != "per_context":
+                    summary[f"{name}_{phase}_{key}"] = value
+    logger.write("summary.json", summary)
+    return summary
