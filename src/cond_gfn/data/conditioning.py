@@ -24,3 +24,16 @@ def temperature_family(temperatures, sites, field, coupling):
     fields = torch.full((len(temperatures), sites), float(field)) / temperatures[:, None]
     couplings = torch.full((len(temperatures),), float(coupling)) / temperatures
     return {"fields": fields, "couplings": couplings, "temperature": temperatures}
+
+def grid_size_conditions(config):
+    physical = config["data"]["physical_conditions"]
+    conditions = {}
+
+    for split in ("train", "val", "test"):
+        conditions[split] = {}
+
+        for grid_size in config["task"][f"{split}_grid_sizes"]:
+            num_sites = grid_size ** 2
+            conditions[split][grid_size] = temperature_family([physical["temperature"]], num_sites, physical["field"], physical["coupling"])
+
+    return conditions

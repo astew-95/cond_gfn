@@ -26,8 +26,10 @@ def training_step(model, optimizer, batch, reward, loss_function, order):
     duration = time.perf_counter() - start
     return float(loss.detach()), duration
 
-
 def train(experiment, config, logger):
+    if experiment.get("grid_size_training", False):
+        from cond_gfn.training.grid_sizes import train_grid_sizes
+        return train_grid_sizes(experiment, config, logger)
     settings, seed = config["training"], config["seed"]
     models, optimizers = experiment["models"], experiment["optimizers"]
     stream = experiment["stream"]
@@ -36,15 +38,58 @@ def train(experiment, config, logger):
     started = time.perf_counter()
     evaluation_seconds = 0.0
 
+    # def record(name):
+    #     nonlocal evaluation_seconds
+    #     begin = time.perf_counter()
+    #     models[name].eval()
+    #     #mean, per_context = evaluate(models[name],conditions=experiment["held_out"],method=config["evaluation"]["method"],reward=experiment["reward"],order=experiment["order"],)
+    #     mean, per_context = evaluate(models[name], conditions=experiment["held_out"], method=config["evaluation"]["method"], reward=experiment["reward"], order=experiment["order"], **config["evaluation"].get("approximation", {}))
+    #     models[name].train()
+    #     evaluation_seconds += time.perf_counter() - begin
+    #     entry = dict(steps=steps[name], training_seconds=seconds[name], **mean, per_context=per_context)
+    #     history[name].append(entry)
+    #     logger.log(steps[name], f"{name}/validation", mean, seconds[name])
+    #     return entry
     def record(name):
         nonlocal evaluation_seconds
         begin = time.perf_counter()
-        models[name].eval()
-        #mean, per_context = evaluate(models[name],conditions=experiment["held_out"],method=config["evaluation"]["method"],reward=experiment["reward"],order=experiment["order"],)
-        mean, per_context = evaluate(models[name], conditions=experiment["held_out"], method=config["evaluation"]["method"], reward=experiment["reward"], order=experiment["order"], **config["evaluation"].get("approximation", {}))
-        models[name].train()
-        evaluation_seconds += time.perf_counter() - begin
+        model = models[name]
+        was_training = model.training
+        model.eval()
+        per_grid_size = {}
+
+        try:
+            if experiment.get("grid_size_training", False):
+                per_context = []
+
+                for grid_size, conditions in experiment["held_out"].items():
+                    size_mean, size_rows = evaluate(
+                        model, conditions, config["evaluation"]["method"], experiment["reward"], experiment["order"],
+                        **config["evaluation"].get("approximation", {})
+                    )
+
+                    per_grid_size[str(grid_size)] = size_mean
+                    per_context.extend({"grid_size": grid_size, **row} for row in size_rows)
+                    logger.log(steps[name], f"{name}/validation/{grid_size}x{grid_size}", size_mean, seconds[name])
+
+                first = next(iter(per_grid_size.values()))
+                mean = {key: sum(result[key] for result in per_grid_size.values()) / len(per_grid_size) for key in first}
+
+            else:
+                mean, per_context = evaluate(
+                    model, experiment["held_out"], config["evaluation"]["method"], experiment["reward"], experiment["order"],
+                    **config["evaluation"].get("approximation", {})
+                )
+
+        finally:
+            model.train(was_training)
+            evaluation_seconds += time.perf_counter() - begin
+
         entry = dict(steps=steps[name], training_seconds=seconds[name], **mean, per_context=per_context)
+
+        if experiment.get("grid_size_training", False):
+            entry["per_grid_size"] = per_grid_size
+
         history[name].append(entry)
         logger.log(steps[name], f"{name}/validation", mean, seconds[name])
         return entry
@@ -64,9 +109,20 @@ def train(experiment, config, logger):
         record(name)
         warm_model = copy.deepcopy(model)
         warm_optimizer = torch.optim.Adam(warm_model.parameters(), lr=settings["lr"])
-        warm_stream = BatchStream( seed + 4,  experiment["train"],  settings["batch_size"],  sample_examples=sample_spin_examples,)
-        for _ in range(5):
+        # warm_stream = BatchStream( seed + 4,  experiment["train"],  settings["batch_size"],  sample_examples=sample_spin_examples,)
+        # for _ in range(5):
+        #     training_step(warm_model, warm_optimizer, warm_stream.next(), experiment["reward"], experiment["loss"], experiment["order"])
+        if experiment.get("grid_size_training", False): # This warms up every training size twice on the disposable model copy while preserving the original behavior for single-size experiments.
+            warm_stream = experiment["make_stream"](seed + 4)
+            warmup_steps = 2 * len(experiment["train"])
+        else:
+            warm_stream = BatchStream(seed + 4, experiment["train"], settings["batch_size"], sample_examples=sample_spin_examples)
+            warmup_steps = 5
+
+        for _ in range(warmup_steps):
             training_step(warm_model, warm_optimizer, warm_stream.next(), experiment["reward"], experiment["loss"], experiment["order"])
+        
+        
         del warm_model, warm_optimizer
 
     for step in range(1, settings["steps"] + 1):
@@ -84,8 +140,16 @@ def train(experiment, config, logger):
 
     budget = max(seconds.values())
     for name in models:
-        continuation = BatchStream( seed + 3,  experiment["train"],  settings["batch_size"],  sample_examples=sample_spin_examples,)
+        # continuation = BatchStream( seed + 3,  experiment["train"],  settings["batch_size"],  sample_examples=sample_spin_examples,)
+        # continuation.load_state_dict(stream.state_dict())
+        if experiment.get("grid_size_training", False):
+            continuation = experiment["make_stream"](seed + 3)
+        else:
+            continuation = BatchStream(seed + 3, experiment["train"], settings["batch_size"], sample_examples=sample_spin_examples)
+
         continuation.load_state_dict(stream.state_dict())
+        
+        
         max_duration = 0.0
         while settings["equal_time"] and seconds[name] < budget:
             if steps[name] >= settings["max_steps"]:
@@ -99,30 +163,51 @@ def train(experiment, config, logger):
             record(name)
         save(name, "final", continuation)
 
-    evaluation = config["evaluation"]
+    # evaluation = config["evaluation"]
+    benchmarks = {}
+    if experiment.get("grid_size_training", False):
+        benchmark_conditions = experiment["test"] if evaluation.get("test_at_end", True) else experiment["held_out"]
+        for name, model in models.items():
+            benchmarks[name] = {}
+            for grid_size, conditions in benchmark_conditions.items():
+                benchmarks[name][str(grid_size)] = sampling_benchmark( model, conditions, evaluation["sample_count"], evaluation["benchmark_repeats"], None, experiment["order"] )
+    else:
+        for name, model in models.items():
+            benchmarks[name] = sampling_benchmark( model, experiment["held_out"], evaluation["sample_count"], evaluation["benchmark_repeats"], experiment["task"], experiment["order"] )
 
-    benchmarks = {
-        name: sampling_benchmark(
-            model,
-            conditions=experiment["held_out"],
-            count=evaluation["sample_count"],
-            repeats=evaluation["benchmark_repeats"],
-            task=experiment["task"],
-            order=experiment["order"],
-        )
-        for name, model in models.items()
-    }
+    # benchmarks = {
+    #     name: sampling_benchmark(
+    #         model,
+    #         conditions=experiment["held_out"],
+    #         count=evaluation["sample_count"],
+    #         repeats=evaluation["benchmark_repeats"],
+    #         task=experiment["task"],
+    #         order=experiment["order"],
+    #     )
+    #     for name, model in models.items()
+    # }
     samples_folder = logger.directory / "samples"
     samples_folder.mkdir(exist_ok=True)
 
-    conditions = {name: values[:1].expand( evaluation["sample_count"], *values.shape[1:] )  for name, values in experiment["held_out"].items() }
+    if experiment.get("grid_size_training", False):
+        for name, model in models.items():
+            model.eval()
+            for grid_size, size_conditions in benchmark_conditions.items():
+                conditions = {key: value[:1].expand(evaluation["sample_count"], *value.shape[1:]) for key, value in size_conditions.items()}
+                generator = torch.Generator().manual_seed(123456)
+                with torch.no_grad():
+                    draws = experiment["sampler"](model, conditions, generator)
+                payload = {"samples": draws, "conditions": conditions, "grid_size": grid_size}
+                torch.save(payload, samples_folder / f"{name}_{grid_size}x{grid_size}.pt")
 
-    for name, model in models.items():
-        model.eval()
-        generator = torch.Generator().manual_seed(123456)
-        with torch.no_grad():
-            draws = experiment["sampler"](model, conditions, generator)
-        torch.save( {"samples": draws, "conditions": conditions}, samples_folder / f"{name}.pt", )
+    else:
+        conditions = {key: value[:1].expand(evaluation["sample_count"], *value.shape[1:]) for key, value in experiment["held_out"].items()}
+        for name, model in models.items():
+            model.eval()
+            generator = torch.Generator().manual_seed(123456)
+            with torch.no_grad():
+                draws = experiment["sampler"](model, conditions, generator)
+            torch.save({"samples": draws, "conditions": conditions}, samples_folder / f"{name}.pt")
     
     if evaluation["method"] == "exact_enumeration":
         export_distribution(samples_folder / "distribution.csv", models, experiment["held_out"]["fields"], experiment["held_out"]["couplings"], experiment["reward"], experiment["order"])

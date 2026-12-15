@@ -28,10 +28,10 @@ class FNO(nn.Module):
     """
     [batch, 6, sites] -> (logits [batch, sites, 2], log_z [batch]).
     """
-
-    def __init__(self, width=24, modes=4, layers=2):
-        super().__init__()
-        self.lift = nn.Conv1d(6, width, 1)
+    def __init__(self, width=24, modes=4, layers=2, in_channels=6, log_z_per_site=False, ):     
+        super().__init__() 
+        self.log_z_per_site = log_z_per_site    # added for grid size normalization, not used in the original timed comparison.  
+        self.lift = nn.Conv1d(in_channels, width, 1)    
         self.spectral = nn.ModuleList([SpectralConv1d(width, modes) for _ in range(layers)])
         self.local = nn.ModuleList([nn.Conv1d(width, width, 1) for _ in range(layers)])
         self.policy = site_policy_head(width)
@@ -41,7 +41,17 @@ class FNO(nn.Module):
         hidden = self.lift(features)
         for spectral, local in zip(self.spectral, self.local):
             hidden = functional.gelu(spectral(hidden) + local(hidden))
+        # logits = self.policy(hidden).transpose(1, 2)
+        # # Original initialization offset; this is not the exact partition function.
+        # log_normalizer = self.partition(hidden.mean(-1)).squeeze(-1)
+        # return logits, log_normalizer + features.shape[-1] * math.log(2)
         logits = self.policy(hidden).transpose(1, 2)
-        # Original initialization offset; this is not the exact partition function.
-        log_normalizer = self.partition(hidden.mean(-1)).squeeze(-1)
-        return logits, log_normalizer + features.shape[-1] * math.log(2)
+
+        num_sites = features.shape[-1]
+        correction = self.partition(hidden.mean(-1)).squeeze(-1)
+
+        if self.log_z_per_site:
+            log_z = num_sites * (math.log(2) + correction)
+        else:
+            log_z = num_sites * math.log(2) + correction
+        return logits, log_z
