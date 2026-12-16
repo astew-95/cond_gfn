@@ -10,11 +10,25 @@ import yaml
 import math
 import re
 import statistics
+import numpy as np
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 plt.rcParams.update({"font.family": "serif", "font.serif": ["Times New Roman", "Times", "DejaVu Serif"]})
+
+
+def compact_parameter(name, values):
+    """Helps with printing the parameter values in the plot's subtitle"""
+    if hasattr(values, "detach"):
+        values = values.detach().cpu().numpy()
+    values = np.asarray(values).ravel()
+
+    if values.size == 1 or np.allclose(values, values[0]):
+        return f"{name}={values[0]:.3g}"
+
+    return f"{name} range=[{values.min():.3g}, {values.max():.3g}]"
+
 
 def open_images(paths):
     """Use the system image viewer; keep PNGs available on headless machines."""
@@ -80,6 +94,13 @@ def plot_results(run_directories, output_directory, open_plots=False):
 
     run_title = "\n".join(dict.fromkeys(run_labels))
     heading, _, subtitle = run_title.partition("\n")
+    
+    # if "temperature" not in config["data"]:
+    #     subtitle = (
+    #         f"{compact_parameter('h', fields)} | "
+    #         f"{compact_parameter('J', coupling)}"
+    #     )
+    # axis.set_title(subtitle, fontsize=10)
 
     # Collect the held-out variables names for the plot title. 
     held_out_variables = set()
@@ -143,7 +164,6 @@ def plot_results(run_directories, output_directory, open_plots=False):
                     points = [(entry[x_key], entry[metric]) for entry in history if is_numeric(entry.get(x_key)) and is_numeric(entry.get(metric))]
                     if not points:
                         continue
-
                     x_values, y_values = zip(*points)
                     axis.plot(x_values, y_values, color=colors[name], alpha=0.75, marker=".", label=f"{name}, seed {seed}, run {run_index + 1}")
                     plotted = True
@@ -154,7 +174,8 @@ def plot_results(run_directories, output_directory, open_plots=False):
                 axis.grid(alpha=0.21)
                 axis.legend(fontsize="small")
                 figure.suptitle(f"{metric_label} for {heading}".title().replace("Kl", "KL").replace("X","x"), fontsize=18) # (held-out: {held_out_label})
-                axis.set_title(f"{subtitle}\n".title().replace("Kl", "KL").replace("X","x"), fontsize=7, color="grey")
+                if "temperature" in config["data"]:
+                    axis.set_title(f"{subtitle}\n".title().replace("Kl", "KL").replace("X","x"), fontsize=7, color="grey")
                 save(figure, f"{prefix}_{suffix}.png")
             else:
                 plt.close(figure)

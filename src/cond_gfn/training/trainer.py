@@ -7,24 +7,44 @@ from cond_gfn.models.conditional_ffn import parameter_count
 from cond_gfn.training.checkpoints import save_checkpoint
 from cond_gfn.training.evaluation import evaluate, export_distribution, sampling_benchmark
 
-def training_step(model, optimizer, batch, reward, loss_function, order):
+def training_step(model, optimizer, batch, reward, loss_function, order, uniform_training=False):
     """
     Time reward + forward + backward + clipping + Adam, excluding batch creation.
     """
-    start = time.perf_counter()
-    optimizer.zero_grad(set_to_none=True)
-    spins, conditions = batch
-    fields = conditions["fields"]
-    couplings = conditions["couplings"]
-    trajectory = score_trajectory(model, spins, fields, couplings, order)
-    loss = loss_function(trajectory, reward(spins, fields, couplings))
-    if not torch.isfinite(loss):
-        raise RuntimeError("Nonfinite trajectory-balance loss.")
-    loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-    optimizer.step()
-    duration = time.perf_counter() - start
-    return float(loss.detach()), duration
+    if uniform_training:
+        start = time.perf_counter()
+        optimizer.zero_grad(set_to_none=True)
+        spins, conditions = batch
+        fields = conditions["fields"]
+        couplings = conditions["couplings"]
+        trajectory = score_trajectory(model, spins, fields, couplings, order)
+        loss = loss_function(trajectory, reward(spins, fields, couplings))
+        if not torch.isfinite(loss):
+            raise RuntimeError("Nonfinite trajectory-balance loss.")
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        optimizer.step()
+        duration = time.perf_counter() - start
+        return float(loss.detach()), duration
+    else:
+        start = time.perf_counter()
+        optimizer.zero_grad(set_to_none=True)
+        
+        spins, conditions = batch
+        fields = conditions["fields"]
+        couplings = conditions["couplings"]
+
+        spins = sample(model, fields, couplings, generator=None, order=order)
+        trajectory = score_trajectory(model, spins, fields, couplings, order)
+
+        loss = loss_function(trajectory, reward(spins, fields, couplings))
+        if not torch.isfinite(loss):
+            raise RuntimeError("Nonfinite trajectory-balance loss.")
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        optimizer.step()
+        duration = time.perf_counter() - start
+        return float(loss.detach()), duration
 
 def train(experiment, config, logger):
     if experiment.get("grid_size_training", False):
@@ -38,18 +58,6 @@ def train(experiment, config, logger):
     started = time.perf_counter()
     evaluation_seconds = 0.0
 
-    # def record(name):
-    #     nonlocal evaluation_seconds
-    #     begin = time.perf_counter()
-    #     models[name].eval()
-    #     #mean, per_context = evaluate(models[name],conditions=experiment["held_out"],method=config["evaluation"]["method"],reward=experiment["reward"],order=experiment["order"],)
-    #     mean, per_context = evaluate(models[name], conditions=experiment["held_out"], method=config["evaluation"]["method"], reward=experiment["reward"], order=experiment["order"], **config["evaluation"].get("approximation", {}))
-    #     models[name].train()
-    #     evaluation_seconds += time.perf_counter() - begin
-    #     entry = dict(steps=steps[name], training_seconds=seconds[name], **mean, per_context=per_context)
-    #     history[name].append(entry)
-    #     logger.log(steps[name], f"{name}/validation", mean, seconds[name])
-    #     return entry
     def record(name):
         nonlocal evaluation_seconds
         begin = time.perf_counter()
@@ -163,7 +171,7 @@ def train(experiment, config, logger):
             record(name)
         save(name, "final", continuation)
 
-    # evaluation = config["evaluation"]
+    evaluation = config["evaluation"]
     benchmarks = {}
     if experiment.get("grid_size_training", False):
         benchmark_conditions = experiment["test"] if evaluation.get("test_at_end", True) else experiment["held_out"]
