@@ -7,44 +7,28 @@ from cond_gfn.models.conditional_ffn import parameter_count
 from cond_gfn.training.checkpoints import save_checkpoint
 from cond_gfn.training.evaluation import evaluate, export_distribution, sampling_benchmark
 
-def training_step(model, optimizer, batch, reward, loss_function, order, uniform_training=False):
+def training_step(model, optimizer, batch, reward, loss_function, order, on_policy=True):
     """
     Time reward + forward + backward + clipping + Adam, excluding batch creation.
     """
-    if uniform_training:
-        start = time.perf_counter()
-        optimizer.zero_grad(set_to_none=True)
-        spins, conditions = batch
-        fields = conditions["fields"]
-        couplings = conditions["couplings"]
-        trajectory = score_trajectory(model, spins, fields, couplings, order)
-        loss = loss_function(trajectory, reward(spins, fields, couplings))
-        if not torch.isfinite(loss):
-            raise RuntimeError("Nonfinite trajectory-balance loss.")
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-        optimizer.step()
-        duration = time.perf_counter() - start
-        return float(loss.detach()), duration
+    start = time.perf_counter()
+    optimizer.zero_grad(set_to_none=True)
+    spins, conditions = batch
+    fields = conditions["fields"]
+    couplings = conditions["couplings"]
+    if not on_policy:
+        trajectory = score_trajectory(model, spins, fields, couplings, order) # uniform sampling
     else:
-        start = time.perf_counter()
-        optimizer.zero_grad(set_to_none=True)
-        
-        spins, conditions = batch
-        fields = conditions["fields"]
-        couplings = conditions["couplings"]
-
         spins = sample(model, fields, couplings, generator=None, order=order)
         trajectory = score_trajectory(model, spins, fields, couplings, order)
-
-        loss = loss_function(trajectory, reward(spins, fields, couplings))
-        if not torch.isfinite(loss):
-            raise RuntimeError("Nonfinite trajectory-balance loss.")
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-        optimizer.step()
-        duration = time.perf_counter() - start
-        return float(loss.detach()), duration
+    loss = loss_function(trajectory, reward(spins, fields, couplings))
+    if not torch.isfinite(loss):
+        raise RuntimeError("Nonfinite trajectory-balance loss.")
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+    optimizer.step()
+    duration = time.perf_counter() - start
+    return float(loss.detach()), duration
 
 def train(experiment, config, logger):
     if experiment.get("grid_size_training", False):

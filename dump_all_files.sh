@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+cd /Users/alexastewart/research/courses/neural_networks/project/cond_gfn/
+
 output="${1:-files-dump.txt}"
-ignore_dirs=("runs")
+ignore_dirs=("runs" "__pycache__" ".git" ".idea" ".vscode" "venv" "env" "build" "dist" "configs" "logs" "results")
 
 # Build the folder exclusion expression.
 prune=()
@@ -20,7 +22,7 @@ fi
 
 find_args+=(
     -type f
-    '(' -iname '*.sh' -o -iname '*.py' -o -iname '*.txt' ')'
+    '(' -iname '*.sh' -o -iname '*.py' ')'
     ! -name 'dump_all_files.sh'
     ! -name 'files-dump.txt'
     -print0
